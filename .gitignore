@@ -1,6 +1,25 @@
-node_modules/
+
+# Environment and secrets
 .env
 .env.*
 !.env.example
+
+# Node.js
+node_modules/
 npm-debug.log*
+
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Local files
 .DS_Store
