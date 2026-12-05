@@ -11,11 +11,14 @@ jobs:
 
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
+      - name: Clone repository
+        run: |
+          rm -rf repo
+          git clone --branch feat/devops-setup --single-branch https://github.com/keshsgs/APP-SKELETON.git repo
+          cd repo
+          git status
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: node --check server.js
-      - run: docker build -t app-skeleton:ci .
+      - run: cd repo && node --check server.js
+      - run: cd repo && docker build -t app-skeleton:ci .
