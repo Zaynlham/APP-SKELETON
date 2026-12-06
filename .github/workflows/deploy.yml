@@ -1,32 +1,203 @@
-name: Build and Test Application
+
+name: Build and Deploy to AWS
 
 on:
   push:
     branches:
       - feature/vishnu-devops-readiness
+
   pull_request:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
-  build-and-test:
-    name: Build and Test
+  build-and-deploy:
+    name: Build, Push and Deploy
     runs-on: ubuntu-latest
 
     steps:
+      # Configure SHA-256 before checkout because this repository
+      # uses Git's SHA-256 object format.
       - name: Configure Git SHA-256 object format
-        run: |
-          git --version
-          git config --global init.defaultObjectFormat sha256
+        run: git config --global init.defaultObjectFormat sha256
 
+      # 1. Checkout source code
       - name: Checkout source code
         uses: actions/checkout@v4
 
+      # 2. Validate Node.js application
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '24'
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Validate application
+        run: node --check server.js
+
+      # 3. Build Docker image
+      - name: Build Docker image
+        run: docker build -t app-skeleton:${{ github.sha }} .
+
+      # Deployment steps are skipped for pull requests.
+      # They run only for pushes and manual workflow dispatches.
+      - name: Configure AWS credentials using OIDC
+        if: github.event_name != 'pull_request'
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      # 4. Authenticate with Amazon ECR
+      - name: Login to Amazon ECR
+        if: github.event_name != 'pull_request'
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # 5. Push Docker image to ECR
+      - name: Build and push Docker image
+        if: github.event_name != 'pull_request'
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+        run: |
+          IMAGE_URI="${ECR_REGISTRY}/${ECR_REPOSITORY}:${IMAGE_TAG}"
+
+          docker tag app-skeleton:${IMAGE_TAG} "${IMAGE_URI}"
+
+          docker push "${IMAGE_URI}"
+
+          echo "IMAGE_URI=${IMAGE_URI}" >> "$GITHUB_ENV"
+
+      # 6. Deploy to EC2 using AWS Systems Manager
+      - name: Deploy application through SSM
+        if: github.event_name != 'pull_request'
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          IMAGE_URI: ${{ env.IMAGE_URI }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+          DEPLOYMENT_ID: ${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          REMOTE_SCRIPT=$(cat <<EOF
+          set -euo pipefail
+
+          AWS_REGION='${AWS_REGION}'
+          ECR_REGISTRY='${ECR_REGISTRY}'
+          IMAGE_URI='${IMAGE_URI}'
+          IMAGE_TAG='${IMAGE_TAG}'
+          DEPLOYMENT_ID='${DEPLOYMENT_ID}'
+          INSTANCE_ID='${EC2_INSTANCE_ID}'
+
+          echo "Logging in to Amazon ECR..."
+          aws ecr get-login-password --region "\$AWS_REGION" \
+            | docker login --username AWS --password-stdin "\$ECR_REGISTRY"
+
+          echo "Pulling application image..."
+          docker pull "\$IMAGE_URI"
+
+          echo "Replacing previous application container..."
+          docker rm -f app-skeleton || true
+
+          echo "Starting application container..."
+          docker run -d \
+            --name app-skeleton \
+            --restart unless-stopped \
+            -p 3000:3000 \
+            -e APP_ENV=dev \
+            -e APP_VERSION="\$IMAGE_TAG" \
+            -e APP_REGION="\$AWS_REGION" \
+            -e INSTANCE_ID="\$INSTANCE_ID" \
+            -e DEPLOYMENT_ID="\$DEPLOYMENT_ID" \
+            -e LOG_LEVEL=info \
+            -e PORT=3000 \
+            "\$IMAGE_URI"
+
+          echo "Waiting for application health and readiness..."
+
+          for attempt in \$(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/api/health \
+              && curl -fsS http://127.0.0.1:3000/api/ready; then
+              echo "Health and readiness checks passed."
+              exit 0
+            fi
+
+            echo "Attempt \$attempt failed. Retrying..."
+            sleep 5
+          done
+
+          echo "Application verification failed."
+          docker logs app-skeleton
+          exit 1
+          EOF
+          )
+
+          PARAMETERS=$(jq -n --arg script "$REMOTE_SCRIPT" \
+            '{commands: [$script]}')
+
+          echo "Sending deployment command to EC2..."
+
+          COMMAND_ID=$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name "AWS-RunShellScript" \
+            --comment "Deploy app-skeleton ${IMAGE_TAG}" \
+            --parameters "$PARAMETERS" \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "SSM Command ID: $COMMAND_ID"
+
+          # Wait for SSM command completion.
+          for attempt in $(seq 1 36); do
+            STATUS=$(aws ssm get-command-invocation \
+              --command-id "$COMMAND_ID" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query "Status" \
+              --output text 2>/dev/null || true)
+
+            echo "Deployment status: $STATUS"
+
+            case "$STATUS" in
+              Success)
+                echo "Deployment completed successfully."
+
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query "StandardOutputContent" \
+                  --output text
+
+                exit 0
+                ;;
+
+              Failed|Cancelled|TimedOut|Cancelling)
+                echo "Deployment failed."
+
+                aws ssm get-command-invocation \
+                  --command-id "$COMMAND_ID" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query "[StandardOutputContent,StandardErrorContent]" \
+                  --output text
+
+                exit 1
+                ;;
+            esac
+
+            sleep 5
+          done
+
+          echo "Timed out waiting for SSM deployment."
+          exit 1
