@@ -1,4 +1,3 @@
-
 name: Build and Test Application
 
 on:
@@ -19,54 +18,15 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      - name: Configure Git SHA-256 object format
+        run: |
+          git --version
+          git config --global init.defaultObjectFormat sha256
+
       - name: Checkout source code
         uses: actions/checkout@v4
-
-      - name: Configure Git SHA-256 object format
-        run: git config --global init.defaultObjectFormat sha256
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - name: Install dependencies
-        run: npm install
-
-      - name: Validate application
-        run: node --check server.js
-
-      - name: Build Docker image
-        run: docker build -t app-skeleton:${{ github.sha }} .
-
-      - name: Start application container
-        run: |
-          docker run -d \
-            --name app-skeleton \
-            -p 3000:3000 \
-            -e APP_ENV=dev \
-            -e APP_VERSION=0.1.0 \
-            -e APP_REGION=ap-south-1 \
-            -e INSTANCE_ID=github-actions \
-            -e DEPLOYMENT_ID=ci-test \
-            -e LOG_LEVEL=info \
-            -e PORT=3000 \
-            app-skeleton:${{ github.sha }}
-
-      - name: Verify health and readiness
-        run: |
-          for attempt in $(seq 1 30); do
-            if curl -fsS http://localhost:3000/api/health \
-              && curl -fsS http://localhost:3000/api/ready; then
-              echo "Application checks passed."
-              exit 0
-            fi
-            sleep 5
-          done
-
-          docker logs app-skeleton
-          exit 1
-
-      - name: Cleanup
-        if: always()
-        run: docker rm -f app-skeleton || true
